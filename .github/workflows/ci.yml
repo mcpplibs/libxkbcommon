@@ -1,0 +1,73 @@
+name: ci
+on:
+  push: { branches: [main], tags: ['v*', '[0-9]*'] }
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy: { fail-fast: false, matrix: { toolchain: [default, llvm] } }
+    name: build (${{ matrix.toolchain }})
+    steps:
+      - uses: actions/checkout@v4
+      # XLINGS_NON_INTERACTIVE: the installer otherwise reads /dev/tty, which a
+      # runner has but is not connected to. XLINGS_VERSION pins the installer
+      # so a red run can be told apart from an ecosystem change.
+      - name: Install xlings + mcpp
+        env: { XLINGS_NON_INTERACTIVE: "1", XLINGS_VERSION: "2026.8.27.5" }
+        run: |
+          curl -fsSL https://d2learn.org/xlings-install.sh | bash
+          echo "$HOME/.xlings/bin" >> "$GITHUB_PATH"
+          "$HOME/.xlings/bin/xlings" install mcpp
+          echo "$HOME/.xlings/subos/default/bin" >> "$GITHUB_PATH"
+      - name: Select toolchain
+        if: matrix.toolchain != 'default'
+        run: mcpp toolchain install ${{ matrix.toolchain }} && mcpp toolchain default ${{ matrix.toolchain }}
+      - name: Build and test
+        run: |
+          mcpp --version
+          mcpp build --workspace
+          mcpp test -p mcpp/xkbcommon
+      - name: every declared source became an object
+        run: |
+          n=$(find mcpp/xkbcommon/target -name '*.o' | wc -l)
+          echo "compiled $n object(s)"
+          [ "$n" -ge 3 ] || { echo "::error::only $n objects"; exit 1; }
+
+  generated:
+    name: parser.c matches src/xkbcomp/parser.y
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The parser is checked in so no bison runs in a consumer's build.
+      # Checked in means it can drift; this stops it. And it regenerates from
+      # upstream/include/linux — the bundled copy — because generating from
+      # `-p _xkbcommon_` renames every symbol bison emits; regenerating without
+      # it would produce a parser that exports bison.s default names.
+      - name: regenerate and diff
+        run: |
+          sudo apt-get install -y --no-install-recommends bison >/dev/null
+          ./mcpp/tools/genparser.sh
+          if ! git diff --quiet; then
+            echo "::error::mcpp/generated/parser.c is out of date — run mcpp/tools/genparser.sh"
+            git diff --stat
+            exit 1
+          fi
+          echo "parser matches parser.y"
+
+  upstream:
+    name: upstream/ is the release tarball, unmodified
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: diff upstream/ against libxkbcommon 1.13.2
+        run: |
+          curl -L -fsS -o e.tar.gz "https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.13.2.tar.gz"
+          echo "acc4d5f7c3cbba5f9f8d08d8bdbeede84ecede46792f47929aa9321873385528  e.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/p && tar -xzf e.tar.gz -C /tmp/p
+          if diff -r --exclude=__pycache__ /tmp/p/libxkbcommon-xkbcommon-1.13.2 upstream; then
+            echo "upstream/ is pristine"
+          else
+            echo "::error::upstream/ differs. Everything this fork adds belongs under mcpp/."
+            exit 1
+          fi
